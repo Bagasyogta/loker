@@ -12,8 +12,8 @@ if (session_status() === PHP_SESSION_NONE) {
 date_default_timezone_set('Asia/Jakarta');
 
 // Konfigurasi Database MySQL
-define('DB_HOST', '127.0.0.1');
-define('DB_USER', 'root');
+define('DB_HOST', '192.168.2.2');
+define('DB_USER', 'web');
 define('DB_PASS', '');
 define('DB_NAME', 'smart_locker');
 define('DB_PORT', 3306);
