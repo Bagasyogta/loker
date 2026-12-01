@@ -1,4 +1,4 @@
-# Implementasi Sistem Smart Locker Berbasis IoT dengan QR Code dan 2 Factor Authentication (2FA)
+﻿# Implementasi Sistem Smart Locker Berbasis IoT dengan QR Code dan 2 Factor Authentication (2FA)
 
 Proyek ini dibangun secara presisi mengacu pada perancangan **Bab 3 Proposal Skripsi** Program Studi S1 Teknik Komputer, Universitas Pendidikan Indonesia:
 - **Metode**: *Design and Development (D&D)*
@@ -25,7 +25,6 @@ Metopen/
 │   ├── scan_qr.php              # REST API: verifikasi token QR yang dikirim ESP32
 │   ├── check_status.php         # REST API: polling trigger buka pintu solenoid & status sewa
 │   ├── ldr_log.php              # REST API: pencatatan data intensitas cahaya (Lux) LDR
-│   └── simulate_scan.php        # REST API: pemicu simulasi pemindaian untuk demonstrasi
 ├── esp32_cam/
 │   └── esp32_cam.ino            # Firmware ESP32-CAM (Pemindai QR Code via Serial TX)
 ├── esp32_main/
@@ -39,7 +38,6 @@ Metopen/
 ├── sewa.php                     # Alur pemesanan, generate QR, & verifikasi password 2FA (Gambar 3.5)
 ├── akhiri_sewa.php              # Pengakhiran sewa, 2FA, & validasi kecukupan saldo (Gambar 3.7)
 ├── topup.php                    # Pengisian saldo simulasi dummy (Gambar 3.6)
-├── hardware_sim.php             # Simulator Hardware Web Interaktif (LCD, Solenoid, LDR Slider)
 └── README.md                    # Dokumentasi teknis lengkap
 ```
 
@@ -149,15 +147,3 @@ const char* SERVER_BASE_URL = "http://192.168.1.100/Metopen"; // IP Laptop/Serve
 
 ---
 
-## 📟 Simulator Hardware Web ([hardware_sim.php](file:///c:/Users/Saikeno/Documents/Metopen/hardware_sim.php))
-
-Untuk memudahkan pengujian dan presentasi di hadapan penguji tanpa harus selalu menyalakan perangkat keras fisik:
-1. Masuk ke halaman: `http://localhost/Metopen/hardware_sim.php`
-2. Tampilan menyajikan:
-   - **Layar LCD 16x2 I2C**: Menampilkan visual dot-matrix karakter real-time yang sama dengan LCD fisik.
-   - **Indikator Solenoid Lock**: Menampilkan animasi visual saat relay aktif (Hijau/Terbuka) dan terkunci kembali (Merah).
-   - **Slider Sensor LDR**: Menyesuaikan nilai ADC (0-4095) dan menghitung Lux otomatis (Gelap, Redup, Standar, Terang, Sangat Terang).
-   - **Simulasi Scan Serial**: Memilih token QR aktif dan mengirimkannya seolah-olah ditransmisikan oleh kamera ESP32-CAM.
-#   l o k e r  
- #   l o k e r  
- 

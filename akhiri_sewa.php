@@ -10,7 +10,7 @@ $peminjamanId = isset($_GET['id']) ? intval($_GET['id']) : 0;
 
 // Cari data sesi check-in aktif milik user
 $stmtRent = $db->prepare("
-    SELECT p.*, l.no_loker 
+    SELECT p.*, l.no_loker, l.last_seen 
     FROM peminjaman p 
     JOIN loker l ON p.id_loker = l.id 
     WHERE p.id = ? AND p.id_user = ? AND p.status IN ('aktif', 'menunggu_akhiri_scan', 'menunggu_akhiri_password')
@@ -23,6 +23,8 @@ if (!$peminjaman) {
     header("Location: dashboard.php");
     exit;
 }
+
+$isEspOnline = isEspOnline($peminjaman['last_seen']);
 
 // Inisialisasi token QR Check-Out jika status masih 'aktif'
 if ($peminjaman['status'] === 'aktif') {
@@ -49,8 +51,27 @@ $stmtQr = $db->prepare("
 $stmtQr->execute([$peminjamanId]);
 $qrRecord = $stmtQr->fetch();
 
-// Hitung tarif parkir berjalan (dihitung sejak waktu check-in, bertambah Rp 5.000 setiap jam)
-$tariff = calculateParkingTariff($peminjaman['rent_start']);
+// Auto-perbarui QR Check-Out jika kadaluarsa atau tidak aktif saat menunggu scan
+if ($peminjaman['status'] === 'menunggu_akhiri_scan' && (!$qrRecord || $qrRecord['status'] !== 'aktif' || $qrRecord['expired'] < date('Y-m-d H:i:s'))) {
+    $token = 'SL-OUT-' . strtoupper(bin2hex(random_bytes(6))) . '-' . $peminjamanId;
+    $expired = date('Y-m-d H:i:s', strtotime('+15 minutes'));
+    $stmtInsertQr = $db->prepare("
+        INSERT INTO qr_code (id_peminjaman, qr_token, expired, status, tipe, dibuat) 
+        VALUES (?, ?, ?, 'aktif', 'akhiri', NOW())
+    ");
+    $stmtInsertQr->execute([$peminjamanId, $token, $expired]);
+    $stmtQr->execute([$peminjamanId]);
+    $qrRecord = $stmtQr->fetch();
+}
+
+// Hitung tarif parkir berjalan (dibekukan sementara di last_seen jika ESP32 terputus)
+$tariff = calculateParkingTariff(
+    $peminjaman['rent_start'],
+    null,
+    $peminjaman['paused_seconds'] ?? 0,
+    $peminjaman['last_seen'],
+    $isEspOnline
+);
 $totalBiaya = $tariff['fee'];
 $totalJam = $tariff['hours'];
 $durasiText = $tariff['duration_text'];
@@ -59,7 +80,9 @@ $durasiText = $tariff['duration_text'];
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'konfirmasi_checkout') {
     $password = $_POST['password'] ?? '';
 
-    if (empty($password)) {
+    if (!$isEspOnline) {
+        $error = 'Perangkat ESP32 sedang terputus! Waktu pemakaian dijeda sementara. Silakan tunggu hingga ESP32 terhubung kembali untuk melakukan Check-Out.';
+    } elseif (empty($password)) {
         $error = 'Kata sandi wajib diisi untuk konfirmasi check-out!';
     } else {
         $stmtUserDb = $db->prepare("SELECT password, saldo FROM users WHERE id = ?");
@@ -173,6 +196,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         </div>
         <div class="card-body">
 
+            <?php if (!$isEspOnline): ?>
+                <div class="alert alert-warning" style="margin-bottom: 18px;">
+                    <span>⚠️</span>
+                    <div>
+                        <strong>Perangkat ESP32 Sedang Terputus!</strong> Waktu pemakaian & tarif saat ini <strong>dijeda sementara</strong>. Anda dapat melanjutkan Check-Out otomatis setelah ESP32 terhubung kembali.
+                    </div>
+                </div>
+            <?php endif; ?>
+
             <!-- Rincian Biaya Sistem Parkir Berjalan -->
             <div style="background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 20px;">
                 <h4 style="margin-bottom: 10px; color: var(--primary);">Perhitungan Tarif Pemakaian (Sistem Parkir)</h4>
@@ -183,11 +215,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 </div>
                 <div style="display: flex; justify-content: space-between; font-size: 0.88rem; margin-bottom: 4px;">
                     <span style="color: var(--text-muted);">Waktu Check-Out (Saat Ini):</span>
-                    <span><?= date('d M Y, H:i:s'); ?></span>
+                    <span id="checkout-now-display"><?= $isEspOnline ? date('d M Y, H:i:s') : 'Dijeda (ESP32 Offline)'; ?></span>
                 </div>
                 <div style="display: flex; justify-content: space-between; font-size: 0.88rem; margin-bottom: 4px;">
                     <span style="color: var(--text-muted);">Durasi Pemakaian:</span>
-                    <strong><?= $durasiText; ?> (Dihitung <?= $totalJam; ?> Jam)</strong>
+                    <strong id="checkout-duration-display">
+                        <?= $tariff['clock_text']; ?> (<?= $durasiText; ?> &bull; Dihitung <?= $totalJam; ?> Jam)
+                        <?= $tariff['is_paused'] ? ' [DIJEDA]' : ''; ?>
+                    </strong>
                 </div>
                 
                 <div style="display: flex; justify-content: space-between; font-size: 0.95rem; border-top: 1px dashed var(--border); padding-top: 8px; margin-top: 8px;">
@@ -196,7 +231,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 </div>
                 <div style="display: flex; justify-content: space-between; font-size: 1.05rem; margin-top: 4px;">
                     <span><strong>Total Tagihan:</strong></span>
-                    <strong style="color: var(--danger); font-size: 1.15rem;"><?= formatRupiah($totalBiaya); ?></strong>
+                    <strong id="checkout-fee-display" style="color: var(--danger); font-size: 1.15rem;"><?= formatRupiah($totalBiaya); ?></strong>
                 </div>
 
                 <div style="display: flex; justify-content: space-between; font-size: 0.9rem; border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px;">
@@ -223,7 +258,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 </div>
             </div>
 
-            <?php if ($peminjaman['status'] === 'menunggu_akhiri_scan'): ?>
+            <?php if ($peminjaman['status'] === 'menunggu_akhiri_scan' && $isEspOnline): ?>
                 <div class="qr-container">
                     <div class="qr-box" id="qrcode"></div>
                     <div style="margin-top: 12px;">
@@ -238,12 +273,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                         <span style="display:inline-block; animation: spin 1s linear infinite;">⏳</span>
                         <span>Menunggu kamera ESP32-CAM membaca kode check-out...</span>
                     </div>
-
-                    <div style="margin-top: 20px; padding: 12px; background: #f8fafc; border-radius: 8px; width: 100%; border: 1px dashed #cbd5e1;">
-                        <button type="button" class="btn btn-sm btn-secondary" onclick="simulateScan('<?= $qrRecord['qr_token'] ?? ''; ?>')">
-                            📷 Simulasikan Scan oleh ESP32-CAM
-                        </button>
-                    </div>
+                </div>
+            <?php elseif ($peminjaman['status'] === 'menunggu_akhiri_scan' && !$isEspOnline): ?>
+                <div class="qr-container" style="border-color: #cbd5e1; background: #f8fafc;">
+                    <p style="color: var(--text-muted); font-size: 0.9rem;">
+                        ⏸️ Pemindaian QR Check-Out ditunda sementara karena ESP32 sedang terputus.<br>
+                        Kode QR akan otomatis muncul kembali begitu perangkat terhubung.
+                    </p>
                 </div>
             <?php endif; ?>
 
@@ -267,11 +303,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
                         <div class="form-group">
                             <label for="password">Kata Sandi Akun Pengguna</label>
-                            <input type="password" id="password" name="password" class="form-control" placeholder="Masukkan password Anda" required autofocus>
+                            <input type="password" id="password" name="password" class="form-control" placeholder="Masukkan password Anda" <?= !$isEspOnline ? 'disabled' : 'required autofocus'; ?>>
                         </div>
 
-                        <button type="submit" class="btn btn-danger btn-block" style="padding: 12px; font-size: 1rem;">
-                            💰 Bayar (<?= formatRupiah($totalBiaya); ?>) & Buka Pintu Pengambilan
+                        <button type="submit" id="checkout-submit-btn" class="btn btn-danger btn-block" style="padding: 12px; font-size: 1rem;" <?= !$isEspOnline ? 'disabled' : ''; ?>>
+                            <?= $isEspOnline ? '💰 Bayar (' . formatRupiah($totalBiaya) . ') & Buka Pintu Pengambilan' : '⏸️ Menunggu ESP32 Terhubung...'; ?>
                         </button>
                     </form>
                 </div>
@@ -283,48 +319,95 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 </main>
 
 <script>
-<?php if ($peminjaman['status'] === 'menunggu_akhiri_scan' && $qrRecord): ?>
-    new QRCode(document.getElementById("qrcode"), {
-        text: "<?= $qrRecord['qr_token']; ?>",
-        width: 200,
-        height: 200,
-        colorDark : "#0f172a",
-        colorLight : "#ffffff",
-        correctLevel : QRCode.CorrectLevel.H
-    });
+(function() {
+    const HOURLY_RATE = <?= (int)DEFAULT_HOURLY_RATE; ?>;
+    const initialStatus = "<?= $peminjaman['status']; ?>";
+    let espOnline = <?= $isEspOnline ? 'true' : 'false'; ?>;
+    let elapsedSeconds = <?= (int)$tariff['seconds']; ?>;
+    let serverNowMs = <?= time() * 1000; ?>;
+
+    function formatRupiah(num) {
+        return 'Rp ' + Number(num).toLocaleString('id-ID');
+    }
+
+    function formatClockDate(ms) {
+        const d = new Date(ms);
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+        const pad = n => String(n).padStart(2, '0');
+        return `${pad(d.getDate())} ${months[d.getMonth()]} ${d.getFullYear()}, ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    function renderCheckoutTimer() {
+        const totalSec = Math.max(0, Math.floor(elapsedSeconds));
+        const h = Math.floor(totalSec / 3600);
+        const m = Math.floor((totalSec % 3600) / 60);
+        const s = totalSec % 60;
+        const pad = n => String(n).padStart(2, '0');
+        const clock = `${pad(h)}:${pad(m)}:${pad(s)}`;
+
+        let text = '';
+        if (h > 0) text = `${h} Jam ${m} Menit ${s} Detik`;
+        else if (m > 0) text = `${m} Menit ${s} Detik`;
+        else text = `${s} Detik`;
+
+        const hours = Math.max(1, Math.ceil(totalSec / 3600));
+        const fee = hours * HOURLY_RATE;
+
+        const nowEl = document.getElementById('checkout-now-display');
+        const durEl = document.getElementById('checkout-duration-display');
+        const feeEl = document.getElementById('checkout-fee-display');
+        const btnEl = document.getElementById('checkout-submit-btn');
+
+        if (nowEl) {
+            nowEl.textContent = espOnline ? formatClockDate(serverNowMs) : 'Dijeda (ESP32 Offline)';
+        }
+        if (durEl) {
+            durEl.textContent = `${clock} (${text} • Dihitung ${hours} Jam)` + (espOnline ? '' : ' [DIJEDA]');
+        }
+        if (feeEl) {
+            feeEl.textContent = formatRupiah(fee);
+        }
+        if (btnEl && espOnline) {
+            btnEl.textContent = `💰 Bayar (${formatRupiah(fee)}) & Buka Pintu Pengambilan`;
+        }
+    }
+
+    setInterval(() => {
+        if (espOnline) {
+            elapsedSeconds += 1;
+            serverNowMs += 1000;
+            renderCheckoutTimer();
+        }
+    }, 1000);
+
+    <?php if ($peminjaman['status'] === 'menunggu_akhiri_scan' && $qrRecord && $isEspOnline): ?>
+        new QRCode(document.getElementById("qrcode"), {
+            text: "<?= $qrRecord['qr_token']; ?>",
+            width: 200,
+            height: 200,
+            colorDark : "#0f172a",
+            colorLight : "#ffffff",
+            correctLevel : QRCode.CorrectLevel.H
+        });
+    <?php endif; ?>
 
     const pollingInterval = setInterval(() => {
-        fetch('api/check_status.php?mode=user_polling&peminjaman_id=<?= $peminjamanId; ?>')
+        fetch('api/check_status.php?mode=user_polling&peminjaman_id=<?= $peminjamanId; ?>', { cache: 'no-store' })
             .then(res => res.json())
             .then(data => {
-                if (data.status === 'menunggu_akhiri_password' || data.status === 'selesai') {
+                if (data.status !== initialStatus || Boolean(data.esp_online) !== espOnline) {
                     clearInterval(pollingInterval);
                     window.location.reload();
+                    return;
+                }
+                if (data.tariff) {
+                    elapsedSeconds = Number(data.tariff.seconds);
+                    renderCheckoutTimer();
                 }
             })
             .catch(err => console.error(err));
     }, 2000);
-
-    function simulateScan(token) {
-        if (!token) return;
-        fetch('api/simulate_scan.php', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ qr_token: token, ldr_val: 350 })
-        })
-        .then(res => res.json())
-        .then(data => {
-            if (data.status === 'success') {
-                window.location.reload();
-            } else {
-                alert(data.message || 'Gagal simulasi scan');
-            }
-        })
-        .catch(err => {
-            alert('Terjadi kesalahan koneksi.');
-        });
-    }
-<?php endif; ?>
+})();
 </script>
 
 <style>

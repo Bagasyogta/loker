@@ -12,7 +12,7 @@ if (session_status() === PHP_SESSION_NONE) {
 date_default_timezone_set('Asia/Jakarta');
 
 // Konfigurasi Database MySQL
-define('DB_HOST', '10.10.10.254');
+define('DB_HOST', '127.0.0.1');
 define('DB_USER', 'root');
 define('DB_PASS', '');
 define('DB_NAME', 'smart_locker');
@@ -94,6 +94,14 @@ function initDatabaseIfNeeded($pdo) {
                 $pdo->exec("ALTER TABLE loker ADD COLUMN last_seen DATETIME NULL DEFAULT NULL");
             }
         } catch (Exception $e) {}
+
+        // Pastikan kolom paused_seconds ada di tabel peminjaman (Jeda waktu saat ESP32 offline)
+        try {
+            $colPause = $pdo->query("SHOW COLUMNS FROM peminjaman LIKE 'paused_seconds'");
+            if ($colPause->rowCount() === 0) {
+                $pdo->exec("ALTER TABLE peminjaman ADD COLUMN paused_seconds INT NOT NULL DEFAULT 0");
+            }
+        } catch (Exception $e) {}
     } catch (Exception $e) {
         // Abaikan jika ada permission error non-fatal
     }
@@ -137,22 +145,49 @@ function formatRupiah($angka) {
 }
 
 /**
- * Menghitung tarif loker berbasis waktu per jam (sistem tarif seperti parkir)
- * Dihitung setelah check-in, jam pertama Rp 5.000, setiap kelebihan jam bertambah Rp 5.000
+ * Cek apakah perangkat ESP32 sedang terkoneksi (heartbeat <= 10 detik)
  */
-function calculateParkingTariff($rentStart, $rentEnd = null) {
+function isEspOnline($lastSeen, $timeoutSeconds = 10) {
+    if (empty($lastSeen)) {
+        return false;
+    }
+    $lastTs = strtotime($lastSeen);
+    if ($lastTs === false) {
+        return false;
+    }
+    return (time() - $lastTs) <= $timeoutSeconds;
+}
+
+/**
+ * Menghitung tarif loker berbasis waktu per jam (sistem tarif seperti parkir)
+ * Dihitung setelah check-in, jam pertama Rp 5.000, setiap kelebihan jam bertambah Rp 5.000.
+ * Jika ESP32 terputus saat penyewaan berjalan, perhitungan waktu dibekukan di last_seen.
+ */
+function calculateParkingTariff($rentStart, $rentEnd = null, $pausedSeconds = 0, $lastSeen = null, $isEspOnline = true) {
     if (empty($rentStart)) {
         return [
             'seconds' => 0,
             'hours' => 1,
             'fee' => DEFAULT_HOURLY_RATE,
-            'duration_text' => '0 Menit'
+            'duration_text' => '0 Detik',
+            'clock_text' => '00:00:00',
+            'is_paused' => false
         ];
     }
 
     $startTime = strtotime($rentStart);
-    $endTime = $rentEnd ? strtotime($rentEnd) : time();
-    $diffSeconds = max(0, $endTime - $startTime);
+    $isPaused = false;
+
+    if ($rentEnd !== null) {
+        $endTime = strtotime($rentEnd);
+    } elseif (!$isEspOnline && !empty($lastSeen)) {
+        $endTime = strtotime($lastSeen);
+        $isPaused = true;
+    } else {
+        $endTime = time();
+    }
+
+    $diffSeconds = max(0, ($endTime - $startTime) - max(0, (int)$pausedSeconds));
 
     // Sistem parkir: Minimal 1 jam, setiap masuk jam berikutnya dihitung +1 jam
     $hours = max(1, (int)ceil($diffSeconds / 3600.0));
@@ -163,18 +198,22 @@ function calculateParkingTariff($rentStart, $rentEnd = null) {
     $s = $diffSeconds % 60;
 
     if ($h > 0) {
-        $durationText = "{$h} Jam {$m} Menit";
+        $durationText = "{$h} Jam {$m} Menit {$s} Detik";
     } elseif ($m > 0) {
         $durationText = "{$m} Menit {$s} Detik";
     } else {
         $durationText = "{$s} Detik";
     }
 
+    $clockText = sprintf('%02d:%02d:%02d', $h, $m, $s);
+
     return [
         'seconds' => $diffSeconds,
         'hours' => $hours,
         'fee' => $fee,
-        'duration_text' => $durationText
+        'duration_text' => $durationText,
+        'clock_text' => $clockText,
+        'is_paused' => $isPaused
     ];
 }
 

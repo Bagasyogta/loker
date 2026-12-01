@@ -20,7 +20,7 @@ if (!$peminjamanId) {
     $stmtLoker->execute([$lokerId]);
     $loker = $stmtLoker->fetch();
 
-    $isEspOnline = (!empty($loker['last_seen']) && (time() - strtotime($loker['last_seen'])) <= 10);
+    $isEspOnline = isEspOnline($loker['last_seen']);
 
     if (!$loker || $loker['status'] !== 'tersedia' || !$isEspOnline) {
         $_SESSION['flash_error'] = 'Unit loker saat ini tidak tersedia atau mikrokontroler (ESP32) belum terhubung!';
@@ -51,7 +51,7 @@ if (!$peminjamanId) {
 } else {
     // Ambil data peminjaman yang ada
     $stmtRent = $db->prepare("
-        SELECT p.*, l.no_loker 
+        SELECT p.*, l.no_loker, l.last_seen 
         FROM peminjaman p 
         JOIN loker l ON p.id_loker = l.id 
         WHERE p.id = ? AND p.id_user = ?
@@ -65,6 +65,8 @@ if (!$peminjamanId) {
         exit;
     }
 
+    $isEspOnline = isEspOnline($peminjaman['last_seen']);
+
     // Ambil token QR aktif tipe 'sewa' (check-in)
     $stmtQr = $db->prepare("
         SELECT * FROM qr_code 
@@ -74,11 +76,26 @@ if (!$peminjamanId) {
     $stmtQr->execute([$peminjamanId]);
     $qrRecord = $stmtQr->fetch();
 
+    // Auto-perbarui QR jika status masih menunggu_scan namun token sudah kadaluarsa
+    if ($peminjaman['status'] === 'menunggu_scan' && (!$qrRecord || $qrRecord['status'] !== 'aktif' || $qrRecord['expired'] < date('Y-m-d H:i:s'))) {
+        $token = 'SL-IN-' . strtoupper(bin2hex(random_bytes(6))) . '-' . $peminjamanId;
+        $expired = date('Y-m-d H:i:s', strtotime('+15 minutes'));
+        $stmtInsertQr = $db->prepare("
+            INSERT INTO qr_code (id_peminjaman, qr_token, expired, status, tipe, dibuat) 
+            VALUES (?, ?, ?, 'aktif', 'sewa', NOW())
+        ");
+        $stmtInsertQr->execute([$peminjamanId, $token, $expired]);
+        $stmtQr->execute([$peminjamanId]);
+        $qrRecord = $stmtQr->fetch();
+    }
+
     // Proses Verifikasi 2FA (Input Password User sebagai Konfirmasi Kedua)
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'verifikasi_2fa') {
         $password = $_POST['password'] ?? '';
 
-        if (empty($password)) {
+        if (!$isEspOnline) {
+            $error = 'Perangkat ESP32 sedang terputus! Tunggu hingga ESP32 kembali terhubung sebelum membuka loker.';
+        } elseif (empty($password)) {
             $error = 'Kata sandi akun wajib diisi untuk verifikasi 2FA!';
         } else {
             // Ambil hash password terbaru dari database
@@ -223,14 +240,6 @@ if (!$peminjamanId) {
                             <span class="spinner" style="display:inline-block; animation: spin 1s linear infinite;">⏳</span>
                             <span>Menunggu kamera ESP32-CAM membaca kode QR...</span>
                         </div>
-
-                        <!-- Tombol Bantuan Simulasi Scan Kamera -->
-                        <div style="margin-top: 20px; padding: 12px; background: #f8fafc; border-radius: 8px; width: 100%; border: 1px dashed #cbd5e1;">
-                            <span style="font-size: 0.78rem; color: var(--text-muted); display: block; margin-bottom: 6px;">Simulasi Pemindaian Kamera:</span>
-                            <button type="button" class="btn btn-sm btn-secondary" onclick="simulateScan('<?= $qrRecord['qr_token'] ?? ''; ?>')">
-                                📷 Simulasikan Scan oleh ESP32-CAM
-                            </button>
-                        </div>
                     </div>
                 <?php endif; ?>
 
@@ -262,10 +271,17 @@ if (!$peminjamanId) {
                                 </small>
                             </div>
 
-                            <button type="submit" class="btn btn-success btn-block" style="padding: 12px; font-size: 1rem;">
-                                🔓 Konfirmasi Password & Buka Loker
+                            <button type="submit" class="btn btn-success btn-block" style="padding: 12px; font-size: 1rem;" <?= !$isEspOnline ? 'disabled' : ''; ?>>
+                                <?= $isEspOnline ? '🔓 Konfirmasi Password & Buka Loker' : '⏸️ Menunggu ESP32 Terhubung...'; ?>
                             </button>
                         </form>
+                    </div>
+                <?php endif; ?>
+
+                <?php if (!$isEspOnline): ?>
+                    <div class="alert alert-warning" style="margin-top: 14px;">
+                        <span>⚠️</span>
+                        <div><strong>Perangkat ESP32 Terputus!</strong> Halaman akan otomatis aktif kembali setelah mikrokontroler ESP32 terhubung.</div>
                     </div>
                 <?php endif; ?>
 
@@ -273,6 +289,9 @@ if (!$peminjamanId) {
         </div>
 
         <script>
+        const initialEspOnline = <?= $isEspOnline ? 'true' : 'false'; ?>;
+        const currentStatus = "<?= $peminjaman['status']; ?>";
+
         <?php if ($peminjaman['status'] === 'menunggu_scan' && $qrRecord): ?>
             new QRCode(document.getElementById("qrcode"), {
                 text: "<?= $qrRecord['qr_token']; ?>",
@@ -282,40 +301,20 @@ if (!$peminjamanId) {
                 colorLight : "#ffffff",
                 correctLevel : QRCode.CorrectLevel.H
             });
+        <?php endif; ?>
 
-            // Polling status apakah QR sudah discan oleh ESP32-CAM
-            const pollingInterval = setInterval(() => {
-                fetch('api/check_status.php?mode=user_polling&peminjaman_id=<?= $peminjamanId; ?>')
-                    .then(res => res.json())
-                    .then(data => {
-                        if (data.status === 'menunggu_password' || data.status === 'aktif') {
-                            clearInterval(pollingInterval);
-                            window.location.reload();
-                        }
-                    })
-                    .catch(err => console.error(err));
-            }, 2000);
-
-            function simulateScan(token) {
-                if (!token) return;
-                fetch('api/simulate_scan.php', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ qr_token: token, ldr_val: 350 })
-                })
+        // Polling status QR & koneksi ESP32 secara real-time
+        const pollingInterval = setInterval(() => {
+            fetch('api/check_status.php?mode=user_polling&peminjaman_id=<?= $peminjamanId; ?>', { cache: 'no-store' })
                 .then(res => res.json())
                 .then(data => {
-                    if (data.status === 'success') {
+                    if (data.status !== currentStatus || Boolean(data.esp_online) !== initialEspOnline) {
+                        clearInterval(pollingInterval);
                         window.location.reload();
-                    } else {
-                        alert(data.message || 'Gagal simulasi scan');
                     }
                 })
-                .catch(err => {
-                    alert('Terjadi kesalahan koneksi.');
-                });
-            }
-        <?php endif; ?>
+                .catch(err => console.error(err));
+        }, 2000);
         </script>
 
     <?php endif; ?>

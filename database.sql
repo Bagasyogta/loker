@@ -51,6 +51,7 @@ CREATE TABLE `peminjaman` (
   `rent_end` DATETIME DEFAULT NULL,
   `rent_durasi` INT NOT NULL DEFAULT 1, -- dalam jam
   `rent_price` DECIMAL(10,2) NOT NULL DEFAULT 5000.00,
+  `paused_seconds` INT NOT NULL DEFAULT 0,
   `status` ENUM('menunggu_scan', 'menunggu_password', 'aktif', 'menunggu_akhiri_scan', 'menunggu_akhiri_password', 'selesai', 'dibatalkan') NOT NULL DEFAULT 'menunggu_scan',
   `door_unlock_trigger` TINYINT(1) NOT NULL DEFAULT 0,
   `door_unlocked_at` DATETIME DEFAULT NULL,
