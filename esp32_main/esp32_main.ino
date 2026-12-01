@@ -47,8 +47,8 @@
 // =====================================================================
 // KONFIGURASI JARINGAN WIFI DAN ALAMAT SERVER WEB
 // =====================================================================
-const char* WIFI_SSID     = "NAMA_WIFI_ANDA";       // Ganti dengan SSID WiFi Anda
-const char* WIFI_PASSWORD = "PASSWORD_WIFI_ANDA";   // Ganti dengan Password WiFi Anda
+const char* WIFI_SSID     = "DihKoqAku?";       // Ganti dengan SSID WiFi Anda
+const char* WIFI_PASSWORD = "BocilTuyul30";   // Ganti dengan Password WiFi Anda
 
 // Alamat URL Server Web PHP Smart Locker (Host Server Port 4060)
 // Di Docker, web berjalan langsung di root port 4060:
@@ -60,9 +60,10 @@ const char* SERVER_BASE_URL = "http://192.168.2.2:4060";
 #define PIN_RELAY_SOLENOID 23  // Pin pengontrol modul relay solenoid door lock
 #define PIN_SENSOR_LDR     34  // Pin analog input sensor LDR
 
-// Konfigurasi Level Logika Relay (Sebagian besar modul relay aktif LOW)
-#define RELAY_ACTIVE   LOW   // Sinyal untuk membuka solenoid door lock
-#define RELAY_INACTIVE HIGH  // Sinyal untuk mengunci kembali solenoid door lock
+// Konfigurasi Level Logika Relay (Aktif HIGH untuk membuka, LOW untuk mengunci)
+// Catatan: Jika modul relay Anda aktif LOW, balikkan nilai HIGH dan LOW di bawah ini.
+#define RELAY_ACTIVE   HIGH  // Sinyal untuk membuka solenoid door lock
+#define RELAY_INACTIVE LOW   // Sinyal untuk mengunci kembali solenoid door lock
 
 // Konfigurasi Serial2 untuk menerima stream dari ESP32-CAM
 #define CAM_RX_PIN 16
@@ -259,6 +260,7 @@ void setup() {
 
   // Inisialisasi Serial UART2 untuk ESP32-CAM
   SerialCam.begin(115200, SERIAL_8N1, CAM_RX_PIN, CAM_TX_PIN);
+  SerialCam.setTimeout(200);
 
   // Inisialisasi Layar LCD
   Wire.begin(21, 22);
@@ -292,6 +294,24 @@ void setup() {
   }
 
   setLcdStandby();
+
+  // Bersihkan sisa log boot ESP32-CAM di buffer UART2 sebelum masuk loop utama
+  while (SerialCam.available()) {
+    SerialCam.read();
+  }
+}
+
+// Helper membersihkan string dari karakter kontrol / non-ASCII
+String sanitizePrintable(const String& raw) {
+  String out = "";
+  for (size_t i = 0; i < raw.length(); i++) {
+    char c = raw.charAt(i);
+    if (c >= 32 && c <= 126) {
+      out += c;
+    }
+  }
+  out.trim();
+  return out;
 }
 
 // =====================================================================
@@ -300,20 +320,40 @@ void setup() {
 void loop() {
   // 1. CEK APAKAH ADA PAYLOAD QR MASUK DARI ESP32-CAM VIA UART2 (RX2)
   if (SerialCam.available()) {
-    String qrToken = SerialCam.readStringUntil('\n');
-    qrToken.trim();
+    String rawLine = sanitizePrintable(SerialCam.readStringUntil('\n'));
 
-    if (qrToken.length() > 0) {
-      Serial.printf("\n[SERIAL RX] Menerima QR Token dari ESP32-CAM: %s\n", qrToken.c_str());
+    if (rawLine.length() > 0) {
+      String qrToken = "";
 
-      // Tampilkan feedback instan pada LCD
-      updateLcd("QR Terdeteksi!", "Memvalidasi...");
+      // Format standar baru ber-prefix "QR:" agar log boot/driver ESP32-CAM tidak ikut terkirim ke API
+      int prefixIdx = rawLine.indexOf("QR:");
+      if (prefixIdx >= 0) {
+        qrToken = rawLine.substring(prefixIdx + 3);
+        qrToken.trim();
+      } else {
+        // Fallback kompatibilitas jika ESP32-CAM mengirim token langsung (SL-IN-... / SL-OUT-...)
+        int slIdx = rawLine.indexOf("SL-");
+        if (slIdx >= 0) {
+          qrToken = rawLine.substring(slIdx);
+          qrToken.trim();
+        }
+      }
 
-      // Baca sensor LDR saat pemindaian dilakukan (variabel pengujian Bab 3.5)
-      int ldrVal = analogRead(PIN_SENSOR_LDR);
+      if (qrToken.length() > 0) {
+        Serial.printf("\n[SERIAL RX] Menerima QR Token dari ESP32-CAM: %s (len=%d)\n", qrToken.c_str(), qrToken.length());
 
-      // Kirim ke server web untuk verifikasi
-      sendQrTokenToServer(qrToken, ldrVal);
+        // Tampilkan feedback instan pada LCD
+        updateLcd("QR Terdeteksi!", "Memvalidasi...");
+
+        // Baca sensor LDR saat pemindaian dilakukan (variabel pengujian Bab 3.5)
+        int ldrVal = analogRead(PIN_SENSOR_LDR);
+
+        // Kirim ke server web untuk verifikasi
+        sendQrTokenToServer(qrToken, ldrVal);
+      } else {
+        // Abaikan log boot / driver kamera ESP32-CAM (ets..., rst:..., cam_hal...)
+        Serial.printf("[SERIAL CAM IGNORED] %s\n", rawLine.c_str());
+      }
     }
   }
 

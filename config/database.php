@@ -8,9 +8,12 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
+// Samakan zona waktu PHP ke WIB (Asia/Jakarta) agar sinkron dengan MySQL NOW()
+date_default_timezone_set('Asia/Jakarta');
+
 // Konfigurasi Database MySQL
-define('DB_HOST', '192.168.2.2');
-define('DB_USER', 'web');
+define('DB_HOST', '10.10.10.254');
+define('DB_USER', 'root');
 define('DB_PASS', '');
 define('DB_NAME', 'smart_locker');
 define('DB_PORT', 3306);
@@ -47,6 +50,11 @@ function getDbConnection() {
                 die("Koneksi Database Gagal: " . $e->getMessage() . "<br>Pastikan MariaDB aktif dan user '" . DB_USER . "' diizinkan mengakses dari container.");
             }
         }
+
+        // Samakan time_zone sesi MySQL dengan PHP (+07:00 WIB)
+        try {
+            $pdo->exec("SET time_zone = '+07:00'");
+        } catch (Exception $ignored) {}
 
         // Cek dan buat otomatis tabel jika belum ada
         initDatabaseIfNeeded($pdo);

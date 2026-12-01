@@ -18,7 +18,10 @@ if (!$data) {
     $data = $_POST;
 }
 
-$qrToken = trim($data['qr_token'] ?? '');
+$qrToken = trim(preg_replace('/[\x00-\x1F\x7F]/', '', $data['qr_token'] ?? ''));
+if (strpos($qrToken, 'QR:') === 0) {
+    $qrToken = trim(substr($qrToken, 3));
+}
 $ldrVal  = isset($data['ldr_val']) ? intval($data['ldr_val']) : null;
 
 if (empty($qrToken)) {
@@ -54,6 +57,7 @@ if (!$qr) {
     jsonResponse([
         'status' => 'error',
         'message' => 'QR Code Tidak Dikenali!',
+        'received_token' => $qrToken,
         'action' => 'reject',
         'lcd_line1' => 'QR Tidak Valid!',
         'lcd_line2' => 'Akses Ditolak'
