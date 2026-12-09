@@ -13,7 +13,7 @@ $db = getDbConnection();
 if ($mode === 'user_polling') {
     $peminjamanId = intval($_GET['peminjaman_id'] ?? 0);
     $stmt = $db->prepare("
-        SELECT p.id, p.status, p.door_unlock_trigger, p.rent_start, p.paused_seconds, l.last_seen 
+        SELECT p.id, p.status, p.door_unlock_trigger, p.rent_start, p.paused_seconds, p.password_deadline, l.last_seen 
         FROM peminjaman p 
         JOIN loker l ON p.id_loker = l.id 
         WHERE p.id = ?

@@ -91,8 +91,12 @@ if ($qr['tipe'] === 'sewa') {
     $nextStatus = 'menunggu_akhiri_password';
 }
 
-$stmtUpdateRent = $db->prepare("UPDATE peminjaman SET status = ? WHERE id = ?");
-$stmtUpdateRent->execute([$nextStatus, $qr['id_peminjaman']]);
+$stmtUpdateRent = $db->prepare("
+    UPDATE peminjaman 
+    SET status = ?, password_deadline = DATE_ADD(NOW(), INTERVAL ? SECOND) 
+    WHERE id = ?
+");
+$stmtUpdateRent->execute([$nextStatus, TWO_FA_PASSWORD_TIMEOUT, $qr['id_peminjaman']]);
 
 // Catat log sukses tahap 1 (QR Valid) di tabel AKSES
 $stmtLog1 = $db->prepare("

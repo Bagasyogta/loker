@@ -21,6 +21,9 @@ define('DB_PORT', 3306);
 // Tarif Sewa Dasar (Rp per jam)
 define('DEFAULT_HOURLY_RATE', 5000);
 
+// Batas waktu penginputan password 2FA setelah scan QR (detik)
+define('TWO_FA_PASSWORD_TIMEOUT', 20);
+
 /**
  * Mendapatkan koneksi PDO ke MySQL / MariaDB
  * Otomatis membuat database dan tabel jika belum ada di server
@@ -100,6 +103,14 @@ function initDatabaseIfNeeded($pdo) {
             $colPause = $pdo->query("SHOW COLUMNS FROM peminjaman LIKE 'paused_seconds'");
             if ($colPause->rowCount() === 0) {
                 $pdo->exec("ALTER TABLE peminjaman ADD COLUMN paused_seconds INT NOT NULL DEFAULT 0");
+            }
+        } catch (Exception $e) {}
+
+        // Pastikan kolom password_deadline ada di tabel peminjaman (Batas waktu 20 detik 2FA)
+        try {
+            $colDeadline = $pdo->query("SHOW COLUMNS FROM peminjaman LIKE 'password_deadline'");
+            if ($colDeadline->rowCount() === 0) {
+                $pdo->exec("ALTER TABLE peminjaman ADD COLUMN password_deadline DATETIME NULL DEFAULT NULL");
             }
         } catch (Exception $e) {}
     } catch (Exception $e) {
@@ -215,6 +226,28 @@ function calculateParkingTariff($rentStart, $rentEnd = null, $pausedSeconds = 0,
         'clock_text' => $clockText,
         'is_paused' => $isPaused
     ];
+}
+
+/**
+ * Reset sesi 2FA ke tahap scan QR ulang ketika waktu input password 20 detik habis
+ */
+function handle2FaPasswordTimeout($pdo, $peminjamanId, $qrId, $tipe) {
+    $nextStatus = ($tipe === 'sewa') ? 'menunggu_scan' : 'menunggu_akhiri_scan';
+    $hasilLog   = ($tipe === 'sewa') ? 'gagal_timeout_2fa_checkin' : 'gagal_timeout_2fa_checkout';
+
+    $stmtExpireQr = $pdo->prepare("UPDATE qr_code SET status = 'kadaluarsa' WHERE id_peminjaman = ? AND tipe = ? AND status = 'aktif'");
+    $stmtExpireQr->execute([$peminjamanId, $tipe]);
+
+    $stmtReset = $pdo->prepare("UPDATE peminjaman SET status = ?, password_deadline = NULL WHERE id = ?");
+    $stmtReset->execute([$nextStatus, $peminjamanId]);
+
+    $stmtLog = $pdo->prepare("
+        INSERT INTO akses (id_peminjaman, id_qr, qr_valid, password_valid, hasil, waktu) 
+        VALUES (?, ?, 1, 0, ?, NOW())
+    ");
+    $stmtLog->execute([$peminjamanId, $qrId, $hasilLog]);
+
+    $_SESSION['flash_error'] = 'Waktu penginputan password 2FA (' . TWO_FA_PASSWORD_TIMEOUT . ' detik) telah habis! Silakan lakukan scan QR ulang.';
 }
 
 /**

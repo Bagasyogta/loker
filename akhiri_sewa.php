@@ -25,6 +25,9 @@ if (!$peminjaman) {
 }
 
 $isEspOnline = isEspOnline($peminjaman['last_seen']);
+$passwordWrong = false;
+$saldoKurang = false;
+$remaining2faSeconds = TWO_FA_PASSWORD_TIMEOUT;
 
 // Inisialisasi token QR Check-Out jika status masih 'aktif'
 if ($peminjaman['status'] === 'aktif') {
@@ -50,6 +53,22 @@ $stmtQr = $db->prepare("
 ");
 $stmtQr->execute([$peminjamanId]);
 $qrRecord = $stmtQr->fetch();
+
+// Cek batas waktu 20 detik penginputan password 2FA saat check-out
+if ($peminjaman['status'] === 'menunggu_akhiri_password') {
+    if (empty($peminjaman['password_deadline'])) {
+        $stmtSetDeadline = $db->prepare("UPDATE peminjaman SET password_deadline = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE id = ?");
+        $stmtSetDeadline->execute([TWO_FA_PASSWORD_TIMEOUT, $peminjamanId]);
+    } else {
+        $remaining2faSeconds = strtotime($peminjaman['password_deadline']) - time();
+    }
+
+    if (isset($_GET['timeout']) || $remaining2faSeconds <= 0) {
+        handle2FaPasswordTimeout($db, $peminjamanId, $qrRecord['id'] ?? null, 'akhiri');
+        header("Location: dashboard.php");
+        exit;
+    }
+}
 
 // Auto-perbarui QR Check-Out jika kadaluarsa atau tidak aktif saat menunggu scan
 if ($peminjaman['status'] === 'menunggu_akhiri_scan' && (!$qrRecord || $qrRecord['status'] !== 'aktif' || $qrRecord['expired'] < date('Y-m-d H:i:s'))) {
@@ -91,7 +110,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
         // 1. Cek Password (Faktor 2 - 2FA)
         if (!password_verify($password, $currentUser['password'])) {
-            $error = 'Kata sandi salah! Verifikasi tahap kedua (2FA) gagal.';
+            $passwordWrong = true;
+            $error = 'Password salah! Verifikasi tahap kedua (2FA) gagal, silakan coba lagi.';
             $stmtLog = $db->prepare("
                 INSERT INTO akses (id_peminjaman, id_qr, qr_valid, password_valid, hasil, waktu) 
                 VALUES (?, ?, 1, 0, 'gagal_password_checkout', NOW())
@@ -100,7 +120,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         } else {
             // 2. Cek Kecukupan Saldo
             if ($currentUser['saldo'] < $totalBiaya) {
-                $error = 'Saldo Anda tidak mencukupi untuk pembayaran! Total Tagihan: ' . formatRupiah($totalBiaya) . ' (Durasi: ' . $durasiText . '), Saldo Anda: ' . formatRupiah($currentUser['saldo']) . '. Silakan lakukan Top Up terlebih dahulu.';
+                $saldoKurang = true;
+                $error = 'Saldo kurang! Total Tagihan: ' . formatRupiah($totalBiaya) . ' (Durasi: ' . $durasiText . '), Saldo Anda: ' . formatRupiah($currentUser['saldo']) . '. Silakan lakukan Top Up terlebih dahulu.';
                 
                 $stmtLog = $db->prepare("
                     INSERT INTO akses (id_peminjaman, id_qr, qr_valid, password_valid, hasil, waktu) 
@@ -118,7 +139,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     // Update Sesi Peminjaman -> Selesai
                     $stmtUpdatePeminjaman = $db->prepare("
                         UPDATE peminjaman 
-                        SET status = 'selesai', rent_end = NOW(), rent_durasi = ?, rent_price = ?, door_unlock_trigger = 1, door_unlocked_at = NOW() 
+                        SET status = 'selesai', rent_end = NOW(), rent_durasi = ?, rent_price = ?, password_deadline = NULL, door_unlock_trigger = 1, door_unlocked_at = NOW() 
                         WHERE id = ?
                     ");
                     $stmtUpdatePeminjaman->execute([$totalJam, $totalBiaya, $peminjamanId]);
@@ -236,15 +257,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
                 <div style="display: flex; justify-content: space-between; font-size: 0.9rem; border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px;">
                     <span>Saldo Akun Anda:</span>
-                    <strong style="color: <?= $user['saldo'] >= $totalBiaya ? 'green' : 'red'; ?>;">
+                    <strong id="checkout-saldo-display" style="color: <?= $user['saldo'] >= $totalBiaya ? 'green' : 'red'; ?>;">
                         <?= formatRupiah($user['saldo']); ?>
                     </strong>
                 </div>
-                <?php if ($user['saldo'] < $totalBiaya): ?>
-                    <div style="margin-top: 10px;">
-                        <a href="topup.php" class="btn btn-sm btn-success btn-block">+ Top Up Saldo Sekarang</a>
+                <div id="checkout-saldo-warning" class="alert alert-danger" style="<?= $user['saldo'] < $totalBiaya ? '' : 'display: none;'; ?> margin-top: 12px; margin-bottom: 0; flex-direction: column; align-items: stretch; gap: 10px;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                        <span>⚠️</span>
+                        <div><strong>Saldo kurang!</strong> Saldo Anda (<span id="checkout-saldo-kurang-nominal"><?= formatRupiah($user['saldo']); ?></span>) tidak mencukupi untuk membayar total tagihan (<span id="checkout-tagihan-kurang-nominal"><?= formatRupiah($totalBiaya); ?></span>).</div>
                     </div>
-                <?php endif; ?>
+                    <a href="topup.php" class="btn btn-sm btn-success btn-block">+ Top Up Saldo Sekarang</a>
+                </div>
             </div>
 
             <!-- STEP 1: SCAN QR CODE CHECK-OUT -->
@@ -298,12 +321,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                         <span>✅</span> <div><strong>QR Code Check-Out Berhasil Terbaca!</strong> Masukkan kata sandi akun Anda untuk konfirmasi kedua dan membuka pintu loker.</div>
                     </div>
 
+                    <div id="twofa-timer-box" class="alert <?= $remaining2faSeconds <= 5 ? 'alert-danger' : 'alert-info'; ?>" style="margin-bottom: 14px; justify-content: space-between;">
+                        <span>⏱️ <strong>Batas Waktu Input Password 2FA:</strong></span>
+                        <strong style="font-size: 1.05rem;"><span id="twofa-countdown"><?= max(0, (int)$remaining2faSeconds); ?></span> detik</strong>
+                    </div>
+
+                    <?php if (!empty($error)): ?>
+                        <div class="alert alert-danger" style="margin-bottom: 14px;">
+                            <span>❌</span> <div><strong><?= htmlspecialchars($error); ?></strong></div>
+                        </div>
+                    <?php endif; ?>
+
                     <form method="POST" action="akhiri_sewa.php?id=<?= $peminjamanId; ?>">
                         <input type="hidden" name="action" value="konfirmasi_checkout">
 
                         <div class="form-group">
                             <label for="password">Kata Sandi Akun Pengguna</label>
-                            <input type="password" id="password" name="password" class="form-control" placeholder="Masukkan password Anda" <?= !$isEspOnline ? 'disabled' : 'required autofocus'; ?>>
+                            <input type="password" id="password" name="password" class="form-control" style="<?= $passwordWrong ? 'border-color: var(--danger); box-shadow: 0 0 0 3px rgba(239,68,68,0.15);' : ''; ?>" placeholder="Masukkan password Anda" <?= !$isEspOnline ? 'disabled' : 'required autofocus'; ?>>
+                            <small style="color: var(--text-muted); font-size: 0.8rem; margin-top: 4px; display: block;">
+                                Jika waktu <?= TWO_FA_PASSWORD_TIMEOUT; ?> detik habis, Anda akan diarahkan kembali ke dashboard untuk scan QR ulang.
+                            </small>
                         </div>
 
                         <button type="submit" id="checkout-submit-btn" class="btn btn-danger btn-block" style="padding: 12px; font-size: 1rem;" <?= !$isEspOnline ? 'disabled' : ''; ?>>
@@ -321,6 +358,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 <script>
 (function() {
     const HOURLY_RATE = <?= (int)DEFAULT_HOURLY_RATE; ?>;
+    const USER_SALDO = <?= (float)$user['saldo']; ?>;
     const initialStatus = "<?= $peminjaman['status']; ?>";
     let espOnline = <?= $isEspOnline ? 'true' : 'false'; ?>;
     let elapsedSeconds = <?= (int)$tariff['seconds']; ?>;
@@ -357,6 +395,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         const durEl = document.getElementById('checkout-duration-display');
         const feeEl = document.getElementById('checkout-fee-display');
         const btnEl = document.getElementById('checkout-submit-btn');
+        const saldoEl = document.getElementById('checkout-saldo-display');
+        const saldoWarnEl = document.getElementById('checkout-saldo-warning');
+        const tagihanKurangEl = document.getElementById('checkout-tagihan-kurang-nominal');
 
         if (nowEl) {
             nowEl.textContent = espOnline ? formatClockDate(serverNowMs) : 'Dijeda (ESP32 Offline)';
@@ -370,6 +411,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         if (btnEl && espOnline) {
             btnEl.textContent = `💰 Bayar (${formatRupiah(fee)}) & Buka Pintu Pengambilan`;
         }
+        if (saldoEl) {
+            saldoEl.style.color = USER_SALDO >= fee ? 'green' : 'red';
+        }
+        if (saldoWarnEl) {
+            saldoWarnEl.style.display = USER_SALDO < fee ? 'flex' : 'none';
+        }
+        if (tagihanKurangEl) {
+            tagihanKurangEl.textContent = formatRupiah(fee);
+        }
     }
 
     setInterval(() => {
@@ -379,6 +429,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             renderCheckoutTimer();
         }
     }, 1000);
+
+    <?php if ($peminjaman['status'] === 'menunggu_akhiri_password'): ?>
+        let remaining2fa = <?= max(0, (int)$remaining2faSeconds); ?>;
+        const countdownEl = document.getElementById('twofa-countdown');
+        const timerBoxEl = document.getElementById('twofa-timer-box');
+
+        const twofaInterval = setInterval(() => {
+            remaining2fa -= 1;
+            if (remaining2fa <= 0) {
+                clearInterval(twofaInterval);
+                if (countdownEl) countdownEl.textContent = '0';
+                window.location.href = 'akhiri_sewa.php?id=<?= $peminjamanId; ?>&timeout=1';
+                return;
+            }
+            if (countdownEl) countdownEl.textContent = String(remaining2fa);
+            if (timerBoxEl && remaining2fa <= 5) {
+                timerBoxEl.className = 'alert alert-danger';
+            }
+        }, 1000);
+    <?php endif; ?>
 
     <?php if ($peminjaman['status'] === 'menunggu_akhiri_scan' && $qrRecord && $isEspOnline): ?>
         new QRCode(document.getElementById("qrcode"), {

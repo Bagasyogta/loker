@@ -66,6 +66,8 @@ if (!$peminjamanId) {
     }
 
     $isEspOnline = isEspOnline($peminjaman['last_seen']);
+    $passwordWrong = false;
+    $remaining2faSeconds = TWO_FA_PASSWORD_TIMEOUT;
 
     // Ambil token QR aktif tipe 'sewa' (check-in)
     $stmtQr = $db->prepare("
@@ -75,6 +77,22 @@ if (!$peminjamanId) {
     ");
     $stmtQr->execute([$peminjamanId]);
     $qrRecord = $stmtQr->fetch();
+
+    // Cek batas waktu 20 detik penginputan password 2FA
+    if ($peminjaman['status'] === 'menunggu_password') {
+        if (empty($peminjaman['password_deadline'])) {
+            $stmtSetDeadline = $db->prepare("UPDATE peminjaman SET password_deadline = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE id = ?");
+            $stmtSetDeadline->execute([TWO_FA_PASSWORD_TIMEOUT, $peminjamanId]);
+        } else {
+            $remaining2faSeconds = strtotime($peminjaman['password_deadline']) - time();
+        }
+
+        if (isset($_GET['timeout']) || $remaining2faSeconds <= 0) {
+            handle2FaPasswordTimeout($db, $peminjamanId, $qrRecord['id'] ?? null, 'sewa');
+            header("Location: dashboard.php");
+            exit;
+        }
+    }
 
     // Auto-perbarui QR jika status masih menunggu_scan namun token sudah kadaluarsa
     if ($peminjaman['status'] === 'menunggu_scan' && (!$qrRecord || $qrRecord['status'] !== 'aktif' || $qrRecord['expired'] < date('Y-m-d H:i:s'))) {
@@ -107,7 +125,8 @@ if (!$peminjamanId) {
 
             if (!$isPasswordValid) {
                 // Password Salah
-                $error = 'Kata Sandi Salah! Verifikasi faktor kedua (2FA) gagal.';
+                $passwordWrong = true;
+                $error = 'Password salah! Silakan masukkan password akun yang benar sebelum waktu habis.';
 
                 // Catat log gagal ke tabel AKSES
                 $stmtLog = $db->prepare("
@@ -122,7 +141,7 @@ if (!$peminjamanId) {
                     // Update peminjaman: status aktif, waktu mulai sekarang
                     $stmtUpdateRent = $db->prepare("
                         UPDATE peminjaman 
-                        SET status = 'aktif', rent_start = NOW(), door_unlock_trigger = 1, door_unlocked_at = NOW() 
+                        SET status = 'aktif', rent_start = NOW(), password_deadline = NULL, door_unlock_trigger = 1, door_unlocked_at = NOW() 
                         WHERE id = ?
                     ");
                     $stmtUpdateRent->execute([$peminjamanId]);
@@ -260,14 +279,25 @@ if (!$peminjamanId) {
                             <span>✅</span> <div><strong>QR Code Berhasil Dipindai Kamera!</strong> Silakan masukkan password akun Anda untuk konfirmasi kedua.</div>
                         </div>
 
+                        <div id="twofa-timer-box" class="alert <?= $remaining2faSeconds <= 5 ? 'alert-danger' : 'alert-info'; ?>" style="margin-bottom: 14px; justify-content: space-between;">
+                            <span>⏱️ <strong>Batas Waktu Input Password 2FA:</strong></span>
+                            <strong style="font-size: 1.05rem;"><span id="twofa-countdown"><?= max(0, (int)$remaining2faSeconds); ?></span> detik</strong>
+                        </div>
+
+                        <?php if (!empty($error)): ?>
+                            <div class="alert alert-danger" style="margin-bottom: 14px;">
+                                <span>❌</span> <div><strong><?= htmlspecialchars($error); ?></strong></div>
+                            </div>
+                        <?php endif; ?>
+
                         <form method="POST" action="sewa.php?id=<?= $peminjamanId; ?>">
                             <input type="hidden" name="action" value="verifikasi_2fa">
 
                             <div class="form-group">
                                 <label for="password">Kata Sandi Akun Pengguna</label>
-                                <input type="password" id="password" name="password" class="form-control" placeholder="Masukkan password Anda" required autofocus>
+                                <input type="password" id="password" name="password" class="form-control" style="<?= $passwordWrong ? 'border-color: var(--danger); box-shadow: 0 0 0 3px rgba(239,68,68,0.15);' : ''; ?>" placeholder="Masukkan password Anda" required autofocus>
                                 <small style="color: var(--text-muted); font-size: 0.8rem; margin-top: 4px; display: block;">
-                                    Sistem akan memverifikasi password dan membuka solenoid door lock loker.
+                                    Jika waktu <?= TWO_FA_PASSWORD_TIMEOUT; ?> detik habis, Anda akan diarahkan kembali ke dashboard untuk scan QR ulang.
                                 </small>
                             </div>
 
@@ -301,6 +331,26 @@ if (!$peminjamanId) {
                 colorLight : "#ffffff",
                 correctLevel : QRCode.CorrectLevel.H
             });
+        <?php endif; ?>
+
+        <?php if ($peminjaman['status'] === 'menunggu_password'): ?>
+            let remaining2fa = <?= max(0, (int)$remaining2faSeconds); ?>;
+            const countdownEl = document.getElementById('twofa-countdown');
+            const timerBoxEl = document.getElementById('twofa-timer-box');
+
+            const twofaInterval = setInterval(() => {
+                remaining2fa -= 1;
+                if (remaining2fa <= 0) {
+                    clearInterval(twofaInterval);
+                    if (countdownEl) countdownEl.textContent = '0';
+                    window.location.href = 'sewa.php?id=<?= $peminjamanId; ?>&timeout=1';
+                    return;
+                }
+                if (countdownEl) countdownEl.textContent = String(remaining2fa);
+                if (timerBoxEl && remaining2fa <= 5) {
+                    timerBoxEl.className = 'alert alert-danger';
+                }
+            }, 1000);
         <?php endif; ?>
 
         // Polling status QR & koneksi ESP32 secara real-time
