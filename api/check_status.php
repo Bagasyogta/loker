@@ -10,6 +10,9 @@ require_once __DIR__ . '/../config/database.php';
 $mode = $_GET['mode'] ?? 'esp32';
 $db = getDbConnection();
 
+// Otomatis bersihkan sesi 2FA yang sudah melewati batas waktu 20 detik
+processExpired2FaSessions($db);
+
 if ($mode === 'user_polling') {
     $peminjamanId = intval($_GET['peminjaman_id'] ?? 0);
     $stmt = $db->prepare("
@@ -83,10 +86,26 @@ if ($mode === 'dashboard_status') {
         }
     }
 
+    // Ambil pembacaan sensor LDR terbaru (Lux)
+    $latestLdr = null;
+    try {
+        $stmtLdr = $db->query("SELECT nilai_adc, estimasi_lux, kategori, waktu FROM log_sensor_ldr ORDER BY id DESC LIMIT 1");
+        $ldrRow = $stmtLdr->fetch();
+        if ($ldrRow) {
+            $latestLdr = [
+                'adc' => (int)$ldrRow['nilai_adc'],
+                'lux' => (float)$ldrRow['estimasi_lux'],
+                'kategori' => $ldrRow['kategori'],
+                'waktu' => date('H:i:s', strtotime($ldrRow['waktu']))
+            ];
+        }
+    } catch (Exception $e) {}
+
     jsonResponse([
         'status' => 'success',
         'lockers' => $lockersData,
         'active_rental' => $activeData,
+        'latest_ldr' => $latestLdr,
         'hourly_rate' => DEFAULT_HOURLY_RATE
     ]);
 }
@@ -139,9 +158,10 @@ if ($mode === 'esp32') {
     $trigger = $stmt->fetch();
 
     if ($trigger) {
-        // Reset trigger agar solenoid tidak terbuka berulang
+        // Reset trigger agar solenoid tidak terbuka berulang & bersihkan alert LCD
         $stmtReset = $db->prepare("UPDATE peminjaman SET door_unlock_trigger = 0 WHERE id = ?");
         $stmtReset->execute([$trigger['id']]);
+        $db->prepare("UPDATE loker SET lcd_alert_line1 = NULL, lcd_alert_line2 = NULL WHERE id = ?")->execute([$trigger['id_loker']]);
 
         jsonResponse([
             'status' => 'success',
@@ -151,15 +171,42 @@ if ($mode === 'esp32') {
             'lcd_line1' => 'Akses Diterima!',
             'lcd_line2' => 'Loker ' . $trigger['no_loker'] . ' Terbuka'
         ]);
-    } else {
-        // Tidak ada perintah pembukaan pintu, status standby
+    }
+
+    // Cek apakah masih ada sesi yang menunggu input password 2FA
+    $stmtWait = $db->query("SELECT COUNT(*) FROM peminjaman WHERE status IN ('menunggu_password', 'menunggu_akhiri_password')");
+    $hasWaiting2Fa = ((int)$stmtWait->fetchColumn()) > 0;
+
+    // Cek apakah ada notifikasi error / timeout 2FA untuk ditampilkan di LCD
+    $stmtAlert = $db->query("
+        SELECT id, no_loker, lcd_alert_line1, lcd_alert_line2 
+        FROM loker 
+        WHERE lcd_alert_line1 IS NOT NULL AND lcd_alert_line1 <> '' 
+        ORDER BY id ASC LIMIT 1
+    ");
+    $alert = $stmtAlert->fetch();
+
+    if ($alert) {
+        $db->prepare("UPDATE loker SET lcd_alert_line1 = NULL, lcd_alert_line2 = NULL WHERE id = ?")->execute([$alert['id']]);
+
         jsonResponse([
-            'status' => 'idle',
-            'command' => 'none',
-            'lcd_line1' => 'Smart Locker IoT',
-            'lcd_line2' => 'Siap Digunakan'
+            'status' => 'alert',
+            'command' => 'alert',
+            'locker_no' => (int)$alert['no_loker'],
+            'waiting_2fa' => $hasWaiting2Fa,
+            'lcd_line1' => $alert['lcd_alert_line1'],
+            'lcd_line2' => $alert['lcd_alert_line2'] ?? ''
         ]);
     }
+
+    // Tidak ada perintah pembukaan pintu / alert, status standby
+    jsonResponse([
+        'status' => 'idle',
+        'command' => 'none',
+        'waiting_2fa' => $hasWaiting2Fa,
+        'lcd_line1' => 'Smart Locker IoT',
+        'lcd_line2' => 'Siap Digunakan'
+    ]);
 }
 
 jsonResponse(['status' => 'invalid_mode'], 400);

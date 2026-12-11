@@ -37,7 +37,9 @@ CREATE TABLE `loker` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `no_loker` INT NOT NULL UNIQUE,
   `status` ENUM('tersedia', 'terpakai', 'maintenance') NOT NULL DEFAULT 'tersedia',
-  `last_seen` DATETIME DEFAULT NULL
+  `last_seen` DATETIME DEFAULT NULL,
+  `lcd_alert_line1` VARCHAR(32) DEFAULT NULL,
+  `lcd_alert_line2` VARCHAR(32) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- --------------------------------------------------------------------

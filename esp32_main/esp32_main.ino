@@ -52,7 +52,7 @@ const char* WIFI_PASSWORD = "BocilTuyul30";   // Ganti dengan Password WiFi Anda
 
 // Alamat URL Server Web PHP Smart Locker (Host Server Port 4060)
 // Di Docker, web berjalan langsung di root port 4060:
-const char* SERVER_BASE_URL = "http://192.168.2.2:4060";
+const char* SERVER_BASE_URL = "https://locker.saikeno.space";
 
 // =====================================================================
 // DEFINISI PIN PERANGKAT KERAS
@@ -82,9 +82,28 @@ const unsigned long POLLING_INTERVAL_MS = 2000; // Cek trigger buka pintu setiap
 unsigned long lastLdrLogTime = 0;
 const unsigned long LDR_LOG_INTERVAL_MS = 30000; // Kirim data lux setiap 30 detik
 
+// State tracking menunggu input password 2FA untuk handling timeout/error LCD
+bool isWaiting2Fa = false;
+unsigned long wait2FaStartMs = 0;
+String wait2FaLine1 = "QR Valid";
+const unsigned long TWO_FA_LCD_TIMEOUT_MS = 22000; // Batas fallback 22 detik (sinkron server 20 detik)
+
 // =====================================================================
-// FUNGSI HELPER TAMPILAN LCD
+// FUNGSI HELPER KONVERSI SENSOR LDR KE LUX & TAMPILAN LCD
 // =====================================================================
+float calculateLdrLux(int adcVal) {
+  float lux = (4095.0f - (float)adcVal) / 4.0f;
+  if (lux < 1.0f) lux = 1.0f;
+  return lux;
+}
+
+String classifyLdrKategori(float lux) {
+  if (lux < 15.0f) return "Gelap";
+  if (lux <= 100.0f) return "Redup";
+  if (lux <= 300.0f) return "Standar";
+  if (lux <= 750.0f) return "Terang";
+  return "Sangat Terang";
+}
 void updateLcd(String baris1, String baris2) {
   lcd.clear();
   lcd.setCursor(0, 0);
@@ -101,6 +120,7 @@ void setLcdStandby() {
 // FUNGSI BUKA SOLENOID DOOR LOCK
 // =====================================================================
 void triggerUnlockDoor(int lockerNo, int durationSec) {
+  isWaiting2Fa = false;
   Serial.printf("\n[HARDWARE] Membuka Solenoid Lock Unit #%d selama %d detik...\n", lockerNo, durationSec);
   
   updateLcd("Akses Diterima!", "Loker " + String(lockerNo) + " Buka");
@@ -122,11 +142,30 @@ void triggerUnlockDoor(int lockerNo, int durationSec) {
 }
 
 // =====================================================================
+// FUNGSI HELPER CETAK RESPONSE TIME SCAN QR DI SERIAL MONITOR
+// =====================================================================
+void printQrResponseTime(const String& token, int ldrVal, int httpCode, const String& statusLabel, unsigned long httpMs, unsigned long totalMs) {
+  float lux = calculateLdrLux(ldrVal);
+  String kategori = classifyLdrKategori(lux);
+
+  Serial.println("=============================================");
+  Serial.println("[RESPONSE TIME] Hasil Pengujian Scan QR Code");
+  Serial.printf("  Token QR         : %s\n", token.c_str());
+  Serial.printf("  Sensor LDR       : %.2f Lux (%s) [ADC: %d]\n", lux, kategori.c_str(), ldrVal);
+  Serial.printf("  Status HTTP      : %d (%s)\n", httpCode, statusLabel.c_str());
+  Serial.printf("  Latency HTTP API : %lu ms (%.3f detik)\n", httpMs, httpMs / 1000.0);
+  Serial.printf("  Total Response   : %lu ms (%.3f detik)\n", totalMs, totalMs / 1000.0);
+  Serial.println("=============================================");
+}
+
+// =====================================================================
 // FUNGSI MENGIRIM TOKEN QR KE API SERVER (/api/scan_qr.php)
 // =====================================================================
-void sendQrTokenToServer(String token, int ldrVal) {
+void sendQrTokenToServer(String token, int ldrVal, unsigned long scanStartMs) {
   if (WiFi.status() != WL_CONNECTED) {
+    unsigned long totalMs = millis() - scanStartMs;
     updateLcd("WiFi Terputus!", "Gagal Kirim Data");
+    printQrResponseTime(token, ldrVal, -1, "WIFI_OFFLINE", 0, totalMs);
     delay(2000);
     setLcdStandby();
     return;
@@ -147,10 +186,14 @@ void sendQrTokenToServer(String token, int ldrVal) {
   serializeJson(doc, requestBody);
 
   Serial.printf("\n[HTTP POST] Mengirim ke %s\nPayload: %s\n", url.c_str(), requestBody.c_str());
+
+  unsigned long httpStartMs = millis();
   int httpCode = http.POST(requestBody);
+  unsigned long httpMs = 0;
 
   if (httpCode > 0) {
     String response = http.getString();
+    httpMs = millis() - httpStartMs;
     Serial.printf("[HTTP RESPONSE %d] %s\n", httpCode, response.c_str());
 
     StaticJsonDocument<512> resDoc;
@@ -162,23 +205,36 @@ void sendQrTokenToServer(String token, int ldrVal) {
       String line2  = resDoc["lcd_line2"] | "Cek Layar HP";
 
       updateLcd(line1, line2);
+      unsigned long totalMs = millis() - scanStartMs;
+      printQrResponseTime(token, ldrVal, httpCode, status, httpMs, totalMs);
 
       if (status == "success") {
-        // Berhasil terverifikasi, menunggu pengguna input password di web
-        Serial.println("[LOGIKA] QR Valid. Menunggu otorisasi password 2FA di website...");
+        // Berhasil terverifikasi, menunggu pengguna input password di web (batas 20 detik)
+        isWaiting2Fa = true;
+        wait2FaStartMs = millis();
+        wait2FaLine1 = line1;
+        Serial.println("[LOGIKA] QR Valid. Menunggu otorisasi password 2FA di website (maks 20 detik)...");
       } else {
         // QR Gagal / Kadaluarsa
+        isWaiting2Fa = false;
         delay(2500);
         setLcdStandby();
       }
     } else {
+      isWaiting2Fa = false;
       updateLcd("Respon Error", "JSON Parse Gagal");
+      unsigned long totalMs = millis() - scanStartMs;
+      printQrResponseTime(token, ldrVal, httpCode, "JSON_PARSE_ERROR", httpMs, totalMs);
       delay(2000);
       setLcdStandby();
     }
   } else {
+    isWaiting2Fa = false;
+    httpMs = millis() - httpStartMs;
     Serial.printf("[HTTP ERROR] Request gagal, error: %s\n", http.errorToString(httpCode).c_str());
     updateLcd("Server Error", "Koneksi Gagal");
+    unsigned long totalMs = millis() - scanStartMs;
+    printQrResponseTime(token, ldrVal, httpCode, http.errorToString(httpCode), httpMs, totalMs);
     delay(2000);
     setLcdStandby();
   }
@@ -209,6 +265,31 @@ void checkUnlockTrigger() {
         int lockerNo = doc["locker_no"] | 1;
         int durationSec = doc["duration_sec"] | 5;
         triggerUnlockDoor(lockerNo, durationSec);
+      } else if (command == "alert") {
+        String line1 = doc["lcd_line1"] | "Error Akses!";
+        String line2 = doc["lcd_line2"] | "Cek Website";
+        bool stillWaiting = doc["waiting_2fa"] | false;
+
+        Serial.printf("\n[LCD ALERT] %s | %s\n", line1.c_str(), line2.c_str());
+        updateLcd(line1, line2);
+        delay(2500);
+
+        if (stillWaiting) {
+          isWaiting2Fa = true;
+          updateLcd(wait2FaLine1, "Input Password Web");
+        } else {
+          isWaiting2Fa = false;
+          setLcdStandby();
+        }
+      } else if (isWaiting2Fa) {
+        bool stillWaiting = doc["waiting_2fa"] | false;
+        if (!stillWaiting) {
+          isWaiting2Fa = false;
+          Serial.println("\n[LCD] Sesi 2FA berakhir/timeout. Mengembalikan LCD ke standby.");
+          updateLcd("Waktu 2FA Habis!", "Scan QR Ulang");
+          delay(2500);
+          setLcdStandby();
+        }
       }
     }
   }
@@ -223,6 +304,8 @@ void sendLdrTelemetry() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   int ldrVal = analogRead(PIN_SENSOR_LDR);
+  float lux = calculateLdrLux(ldrVal);
+  String kategori = classifyLdrKategori(lux);
 
   HTTPClient http;
   String url = String(SERVER_BASE_URL) + "/api/ldr_log.php";
@@ -239,7 +322,7 @@ void sendLdrTelemetry() {
   http.POST(body);
   http.end();
 
-  Serial.printf("[TELEMETRI] Data LDR terkirim: ADC %d\n", ldrVal);
+  Serial.printf("[TELEMETRI] Sensor LDR: %.2f Lux (%s) | ADC: %d\n", lux, kategori.c_str(), ldrVal);
 }
 
 // =====================================================================
@@ -320,6 +403,7 @@ String sanitizePrintable(const String& raw) {
 void loop() {
   // 1. CEK APAKAH ADA PAYLOAD QR MASUK DARI ESP32-CAM VIA UART2 (RX2)
   if (SerialCam.available()) {
+    unsigned long scanStartMs = millis();
     String rawLine = sanitizePrintable(SerialCam.readStringUntil('\n'));
 
     if (rawLine.length() > 0) {
@@ -348,8 +432,8 @@ void loop() {
         // Baca sensor LDR saat pemindaian dilakukan (variabel pengujian Bab 3.5)
         int ldrVal = analogRead(PIN_SENSOR_LDR);
 
-        // Kirim ke server web untuk verifikasi
-        sendQrTokenToServer(qrToken, ldrVal);
+        // Kirim ke server web untuk verifikasi & hitung response time
+        sendQrTokenToServer(qrToken, ldrVal, scanStartMs);
       } else {
         // Abaikan log boot / driver kamera ESP32-CAM (ets..., rst:..., cam_hal...)
         Serial.printf("[SERIAL CAM IGNORED] %s\n", rawLine.c_str());
@@ -357,11 +441,20 @@ void loop() {
     }
   }
 
-  // 2. PERIODIK POLLING TRIGGER BUKA SOLENOID (SETELAH 2FA DI WEB SUKSES)
+  // 2. PERIODIK POLLING TRIGGER BUKA SOLENOID & STATUS ALERT LCD
   unsigned long now = millis();
   if (now - lastPollingTime >= POLLING_INTERVAL_MS) {
     lastPollingTime = now;
     checkUnlockTrigger();
+  }
+
+  // Fallback jika waktu 2FA habis namun polling sempat terlewat
+  if (isWaiting2Fa && (millis() - wait2FaStartMs >= TWO_FA_LCD_TIMEOUT_MS)) {
+    isWaiting2Fa = false;
+    Serial.println("\n[LCD TIMEOUT] Waktu penginputan password 2FA habis -> Scan QR Ulang.");
+    updateLcd("Waktu 2FA Habis!", "Scan QR Ulang");
+    delay(2500);
+    setLcdStandby();
   }
 
   // 3. PERIODIK PELAPORAN DATA SENSOR LDR UNTUK LOG PENGUJIAN BAB 3.5

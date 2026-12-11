@@ -90,11 +90,19 @@ function initDatabaseIfNeeded($pdo) {
             }
         }
 
-        // Pastikan kolom last_seen ada di tabel loker (Heartbeat status ESP32)
+        // Pastikan kolom last_seen & lcd_alert ada di tabel loker (Heartbeat & Notifikasi LCD ESP32)
         try {
             $colCheck = $pdo->query("SHOW COLUMNS FROM loker LIKE 'last_seen'");
             if ($colCheck->rowCount() === 0) {
                 $pdo->exec("ALTER TABLE loker ADD COLUMN last_seen DATETIME NULL DEFAULT NULL");
+            }
+            $colAlert1 = $pdo->query("SHOW COLUMNS FROM loker LIKE 'lcd_alert_line1'");
+            if ($colAlert1->rowCount() === 0) {
+                $pdo->exec("ALTER TABLE loker ADD COLUMN lcd_alert_line1 VARCHAR(32) NULL DEFAULT NULL");
+            }
+            $colAlert2 = $pdo->query("SHOW COLUMNS FROM loker LIKE 'lcd_alert_line2'");
+            if ($colAlert2->rowCount() === 0) {
+                $pdo->exec("ALTER TABLE loker ADD COLUMN lcd_alert_line2 VARCHAR(32) NULL DEFAULT NULL");
             }
         } catch (Exception $e) {}
 
@@ -229,10 +237,27 @@ function calculateParkingTariff($rentStart, $rentEnd = null, $pausedSeconds = 0,
 }
 
 /**
- * Reset sesi 2FA ke tahap scan QR ulang ketika waktu input password 20 detik habis
+ * Simpan pesan alert 16x2 sementara untuk ditampilkan di LCD ESP32 pada polling berikutnya
  */
-function handle2FaPasswordTimeout($pdo, $peminjamanId, $qrId, $tipe) {
-    $nextStatus = ($tipe === 'sewa') ? 'menunggu_scan' : 'menunggu_akhiri_scan';
+function setLockerLcdAlert($pdo, $lokerId, $line1, $line2) {
+    try {
+        if ($lokerId) {
+            $stmt = $pdo->prepare("UPDATE loker SET lcd_alert_line1 = ?, lcd_alert_line2 = ? WHERE id = ?");
+            $stmt->execute([substr($line1, 0, 16), substr($line2, 0, 16), $lokerId]);
+        } else {
+            $stmt = $pdo->prepare("UPDATE loker SET lcd_alert_line1 = ?, lcd_alert_line2 = ?");
+            $stmt->execute([substr($line1, 0, 16), substr($line2, 0, 16)]);
+        }
+    } catch (Exception $e) {}
+}
+
+/**
+ * Reset sesi 2FA ke tahap awal ketika waktu input password 20 detik habis:
+ * - Check-In ('sewa'): dibatalkan agar user kembali ke ketersediaan unit loker
+ * - Check-Out ('akhiri'): dikembalikan ke status 'aktif' agar user klik Check-Out & scan QR ulang
+ */
+function handle2FaPasswordTimeout($pdo, $peminjamanId, $qrId, $tipe, $lokerId = null, $setSessionFlash = true) {
+    $nextStatus = ($tipe === 'sewa') ? 'dibatalkan' : 'aktif';
     $hasilLog   = ($tipe === 'sewa') ? 'gagal_timeout_2fa_checkin' : 'gagal_timeout_2fa_checkout';
 
     $stmtExpireQr = $pdo->prepare("UPDATE qr_code SET status = 'kadaluarsa' WHERE id_peminjaman = ? AND tipe = ? AND status = 'aktif'");
@@ -241,13 +266,53 @@ function handle2FaPasswordTimeout($pdo, $peminjamanId, $qrId, $tipe) {
     $stmtReset = $pdo->prepare("UPDATE peminjaman SET status = ?, password_deadline = NULL WHERE id = ?");
     $stmtReset->execute([$nextStatus, $peminjamanId]);
 
+    if ($lokerId === null) {
+        $stmtGetLoker = $pdo->prepare("SELECT id_loker FROM peminjaman WHERE id = ?");
+        $stmtGetLoker->execute([$peminjamanId]);
+        $rowLoker = $stmtGetLoker->fetch();
+        $lokerId = $rowLoker['id_loker'] ?? null;
+    }
+
+    setLockerLcdAlert($pdo, $lokerId, 'Waktu 2FA Habis!', 'Scan QR Ulang');
+
     $stmtLog = $pdo->prepare("
         INSERT INTO akses (id_peminjaman, id_qr, qr_valid, password_valid, hasil, waktu) 
         VALUES (?, ?, 1, 0, ?, NOW())
     ");
     $stmtLog->execute([$peminjamanId, $qrId, $hasilLog]);
 
-    $_SESSION['flash_error'] = 'Waktu penginputan password 2FA (' . TWO_FA_PASSWORD_TIMEOUT . ' detik) telah habis! Silakan lakukan scan QR ulang.';
+    if ($setSessionFlash) {
+        if ($tipe === 'sewa') {
+            $_SESSION['flash_error'] = 'Waktu penginputan password 2FA (' . TWO_FA_PASSWORD_TIMEOUT . ' detik) telah habis! Sesi check-in dibatalkan, silakan pilih unit loker dan lakukan scan QR ulang.';
+        } else {
+            $_SESSION['flash_error'] = 'Waktu penginputan password 2FA (' . TWO_FA_PASSWORD_TIMEOUT . ' detik) telah habis! Silakan klik Check-Out dan lakukan scan QR ulang.';
+        }
+    }
+}
+
+/**
+ * Bersihkan otomatis sesi 2FA yang melewati batas waktu 20 detik di server
+ */
+function processExpired2FaSessions($pdo) {
+    try {
+        $stmt = $pdo->query("
+            SELECT id, id_loker, status 
+            FROM peminjaman 
+            WHERE status IN ('menunggu_password', 'menunggu_akhiri_password') 
+              AND password_deadline IS NOT NULL 
+              AND password_deadline <= NOW()
+        ");
+        $expiredRows = $stmt->fetchAll();
+
+        foreach ($expiredRows as $row) {
+            $tipe = ($row['status'] === 'menunggu_password') ? 'sewa' : 'akhiri';
+            $stmtQr = $pdo->prepare("SELECT id FROM qr_code WHERE id_peminjaman = ? AND tipe = ? ORDER BY id DESC LIMIT 1");
+            $stmtQr->execute([$row['id'], $tipe]);
+            $qr = $stmtQr->fetch();
+
+            handle2FaPasswordTimeout($pdo, $row['id'], $qr['id'] ?? null, $tipe, $row['id_loker'], false);
+        }
+    } catch (Exception $e) {}
 }
 
 /**

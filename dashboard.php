@@ -5,9 +5,19 @@ requireLogin();
 $user = getLoggedInUser();
 $db = getDbConnection();
 
+// Otomatis bersihkan sesi 2FA yang melewati batas waktu 20 detik
+processExpired2FaSessions($db);
+
 // Ambil daftar unit loker
 $stmtLoker = $db->query("SELECT * FROM loker ORDER BY no_loker ASC");
 $lockers = $stmtLoker->fetchAll();
+
+// Ambil data pembacaan sensor LDR terbaru dalam Lux
+$latestLdr = null;
+try {
+    $stmtLdr = $db->query("SELECT nilai_adc, estimasi_lux, kategori, waktu FROM log_sensor_ldr ORDER BY id DESC LIMIT 1");
+    $latestLdr = $stmtLdr->fetch();
+} catch (Exception $e) {}
 
 // Cek apakah user sedang memiliki sesi peminjaman aktif atau menunggu
 $stmtActiveRent = $db->prepare("
@@ -175,12 +185,21 @@ unset($_SESSION['flash_success'], $_SESSION['flash_error']);
 
     <!-- Bagian Ketersediaan Loker Fisik -->
     <section style="margin-bottom: 30px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px;">
             <div>
                 <h2>Ketersediaan Unit Loker</h2>
                 <p style="color: var(--text-muted); font-size: 0.85rem;">Status real-time pintu loker yang terhubung dengan mikrokontroler ESP32</p>
             </div>
-            <a href="dashboard.php" class="btn btn-sm btn-secondary">🔄 Refresh Status</a>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <span id="ldr-lux-badge" style="background: #f8fafc; border: 1px solid var(--border); padding: 6px 12px; border-radius: 8px; font-size: 0.82rem; color: #334155;">
+                    <?php if ($latestLdr): ?>
+                        💡 Sensor LDR: <strong><?= number_format((float)$latestLdr['estimasi_lux'], 2, ',', '.'); ?> Lux</strong> (<?= htmlspecialchars($latestLdr['kategori']); ?>)
+                    <?php else: ?>
+                        💡 Sensor LDR: <strong>Menunggu data...</strong>
+                    <?php endif; ?>
+                </span>
+                <a href="dashboard.php" class="btn btn-sm btn-secondary">🔄 Refresh Status</a>
+            </div>
         </div>
 
         <div class="grid-3" id="lockers-grid">
@@ -400,6 +419,13 @@ unset($_SESSION['flash_success'], $_SESSION['flash_error']);
             .then(res => res.json())
             .then(data => {
                 if (data.status !== 'success') return;
+
+                // Update indikator Sensor LDR dalam satuan Lux
+                const ldrEl = document.getElementById('ldr-lux-badge');
+                if (ldrEl && data.latest_ldr) {
+                    const luxFmt = Number(data.latest_ldr.lux).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    ldrEl.innerHTML = `💡 Sensor LDR: <strong>${luxFmt} Lux</strong> (${data.latest_ldr.kategori})`;
+                }
 
                 const hasActiveRental = Boolean(data.active_rental);
 

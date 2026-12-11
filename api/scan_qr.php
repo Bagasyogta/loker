@@ -34,6 +34,7 @@ $db = getDbConnection();
 $db->exec("UPDATE loker SET last_seen = NOW()");
 
 // Jika ada nilai LDR yang dikirim bersamaan, catat ke log_sensor_ldr (Bab 3.5 Pengujian Pencahayaan)
+$cahaya = null;
 if ($ldrVal !== null) {
     $cahaya = classifyLdrLux($ldrVal);
     $stmtLdr = $db->prepare("INSERT INTO log_sensor_ldr (nilai_adc, estimasi_lux, kategori, waktu) VALUES (?, ?, ?, NOW())");
@@ -98,6 +99,9 @@ $stmtUpdateRent = $db->prepare("
 ");
 $stmtUpdateRent->execute([$nextStatus, TWO_FA_PASSWORD_TIMEOUT, $qr['id_peminjaman']]);
 
+// Bersihkan alert LCD lama pada unit loker ini saat QR baru terverifikasi
+$db->prepare("UPDATE loker SET lcd_alert_line1 = NULL, lcd_alert_line2 = NULL WHERE id = ?")->execute([$qr['id_loker']]);
+
 // Catat log sukses tahap 1 (QR Valid) di tabel AKSES
 $stmtLog1 = $db->prepare("
     INSERT INTO akses (id_peminjaman, id_qr, qr_valid, password_valid, hasil, waktu) 
@@ -112,6 +116,8 @@ jsonResponse([
     'peminjaman_id' => $qr['id_peminjaman'],
     'locker_no' => $qr['no_loker'],
     'tipe' => $qr['tipe'],
+    'ldr_lux' => $cahaya['lux'] ?? null,
+    'ldr_kategori' => $cahaya['kategori'] ?? null,
     'lcd_line1' => 'QR Valid: L-' . $qr['no_loker'],
     'lcd_line2' => 'Input Password Web'
 ]);

@@ -49,6 +49,9 @@ if (!$peminjamanId) {
     header("Location: sewa.php?id=" . $peminjamanId);
     exit;
 } else {
+    // Bersihkan sesi 2FA yang sudah melewati batas waktu 20 detik sebelum membaca status
+    processExpired2FaSessions($db);
+
     // Ambil data peminjaman yang ada
     $stmtRent = $db->prepare("
         SELECT p.*, l.no_loker, l.last_seen 
@@ -59,8 +62,12 @@ if (!$peminjamanId) {
     $stmtRent->execute([$peminjamanId, $user['id']]);
     $peminjaman = $stmtRent->fetch();
 
-    if (!$peminjaman) {
-        $_SESSION['flash_error'] = 'Data sesi check-in tidak ditemukan!';
+    if (!$peminjaman || $peminjaman['status'] === 'dibatalkan') {
+        if (empty($_SESSION['flash_error'])) {
+            $_SESSION['flash_error'] = ($peminjaman && $peminjaman['status'] === 'dibatalkan')
+                ? 'Waktu penginputan password 2FA (' . TWO_FA_PASSWORD_TIMEOUT . ' detik) telah habis! Sesi check-in dibatalkan, silakan pilih unit loker dan lakukan scan QR ulang.'
+                : 'Data sesi check-in tidak ditemukan!';
+        }
         header("Location: dashboard.php");
         exit;
     }
@@ -88,7 +95,7 @@ if (!$peminjamanId) {
         }
 
         if (isset($_GET['timeout']) || $remaining2faSeconds <= 0) {
-            handle2FaPasswordTimeout($db, $peminjamanId, $qrRecord['id'] ?? null, 'sewa');
+            handle2FaPasswordTimeout($db, $peminjamanId, $qrRecord['id'] ?? null, 'sewa', $peminjaman['id_loker']);
             header("Location: dashboard.php");
             exit;
         }
@@ -127,6 +134,7 @@ if (!$peminjamanId) {
                 // Password Salah
                 $passwordWrong = true;
                 $error = 'Password salah! Silakan masukkan password akun yang benar sebelum waktu habis.';
+                setLockerLcdAlert($db, $peminjaman['id_loker'], 'Password Salah!', 'Coba Lagi di Web');
 
                 // Catat log gagal ke tabel AKSES
                 $stmtLog = $db->prepare("
@@ -297,7 +305,7 @@ if (!$peminjamanId) {
                                 <label for="password">Kata Sandi Akun Pengguna</label>
                                 <input type="password" id="password" name="password" class="form-control" style="<?= $passwordWrong ? 'border-color: var(--danger); box-shadow: 0 0 0 3px rgba(239,68,68,0.15);' : ''; ?>" placeholder="Masukkan password Anda" required autofocus>
                                 <small style="color: var(--text-muted); font-size: 0.8rem; margin-top: 4px; display: block;">
-                                    Jika waktu <?= TWO_FA_PASSWORD_TIMEOUT; ?> detik habis, Anda akan diarahkan kembali ke dashboard untuk scan QR ulang.
+                                    Jika waktu <?= TWO_FA_PASSWORD_TIMEOUT; ?> detik habis, Anda akan dikembalikan ke ketersediaan unit loker di dashboard untuk scan QR ulang.
                                 </small>
                             </div>
 

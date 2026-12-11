@@ -8,6 +8,9 @@ $error = '';
 
 $peminjamanId = isset($_GET['id']) ? intval($_GET['id']) : 0;
 
+// Bersihkan sesi 2FA yang sudah melewati batas waktu 20 detik sebelum membaca status
+processExpired2FaSessions($db);
+
 // Cari data sesi check-in aktif milik user
 $stmtRent = $db->prepare("
     SELECT p.*, l.no_loker, l.last_seen 
@@ -20,6 +23,20 @@ $peminjaman = $stmtRent->fetch();
 
 if (!$peminjaman) {
     $_SESSION['flash_error'] = 'Tidak ditemukan sesi peminjaman aktif untuk unit loker ini.';
+    header("Location: dashboard.php");
+    exit;
+}
+
+// Jika diarahkan karena timeout (termasuk jika sudah dibersihkan di background oleh processExpired2FaSessions)
+if (isset($_GET['timeout'])) {
+    if ($peminjaman['status'] === 'menunggu_akhiri_password') {
+        $stmtQrTmp = $db->prepare("SELECT id FROM qr_code WHERE id_peminjaman = ? AND tipe = 'akhiri' ORDER BY id DESC LIMIT 1");
+        $stmtQrTmp->execute([$peminjamanId]);
+        $qrTmp = $stmtQrTmp->fetch();
+        handle2FaPasswordTimeout($db, $peminjamanId, $qrTmp['id'] ?? null, 'akhiri', $peminjaman['id_loker']);
+    } else {
+        $_SESSION['flash_error'] = 'Waktu penginputan password 2FA (' . TWO_FA_PASSWORD_TIMEOUT . ' detik) telah habis! Silakan klik Check-Out dan lakukan scan QR ulang.';
+    }
     header("Location: dashboard.php");
     exit;
 }
@@ -64,7 +81,7 @@ if ($peminjaman['status'] === 'menunggu_akhiri_password') {
     }
 
     if (isset($_GET['timeout']) || $remaining2faSeconds <= 0) {
-        handle2FaPasswordTimeout($db, $peminjamanId, $qrRecord['id'] ?? null, 'akhiri');
+        handle2FaPasswordTimeout($db, $peminjamanId, $qrRecord['id'] ?? null, 'akhiri', $peminjaman['id_loker']);
         header("Location: dashboard.php");
         exit;
     }
@@ -112,6 +129,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         if (!password_verify($password, $currentUser['password'])) {
             $passwordWrong = true;
             $error = 'Password salah! Verifikasi tahap kedua (2FA) gagal, silakan coba lagi.';
+            setLockerLcdAlert($db, $peminjaman['id_loker'], 'Password Salah!', 'Coba Lagi di Web');
             $stmtLog = $db->prepare("
                 INSERT INTO akses (id_peminjaman, id_qr, qr_valid, password_valid, hasil, waktu) 
                 VALUES (?, ?, 1, 0, 'gagal_password_checkout', NOW())
@@ -122,6 +140,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             if ($currentUser['saldo'] < $totalBiaya) {
                 $saldoKurang = true;
                 $error = 'Saldo kurang! Total Tagihan: ' . formatRupiah($totalBiaya) . ' (Durasi: ' . $durasiText . '), Saldo Anda: ' . formatRupiah($currentUser['saldo']) . '. Silakan lakukan Top Up terlebih dahulu.';
+                setLockerLcdAlert($db, $peminjaman['id_loker'], 'Saldo Kurang!', 'Top Up Saldo Web');
                 
                 $stmtLog = $db->prepare("
                     INSERT INTO akses (id_peminjaman, id_qr, qr_valid, password_valid, hasil, waktu) 
@@ -465,6 +484,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         fetch('api/check_status.php?mode=user_polling&peminjaman_id=<?= $peminjamanId; ?>', { cache: 'no-store' })
             .then(res => res.json())
             .then(data => {
+                if (initialStatus === 'menunggu_akhiri_password' && data.status === 'aktif') {
+                    clearInterval(pollingInterval);
+                    window.location.href = 'akhiri_sewa.php?id=<?= $peminjamanId; ?>&timeout=1';
+                    return;
+                }
                 if (data.status !== initialStatus || Boolean(data.esp_online) !== espOnline) {
                     clearInterval(pollingInterval);
                     window.location.reload();
